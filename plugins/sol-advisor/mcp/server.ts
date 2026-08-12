@@ -27,12 +27,18 @@ type ManagedFile = { profileKey: string; path: string; hash: string; backup?: st
 type Manifest = { schemaVersion: 1; files: ManagedFile[]; updatedAt: string };
 
 const pluginRoot = resolve(import.meta.dir, "..");
-let pinnedDataDir:{lexical:string;real:string;dev:number;ino:number}|undefined;
+type WindowsDataPolicy="strict"|"codex-managed";
+type CodexAclContext={pluginsRoot:string;referenceRoot:string};
+let codexAclContextForTests:CodexAclContext|undefined;
+let pinnedDataDir:{lexical:string;real:string;dev:number;ino:number;windowsPolicy?:WindowsDataPolicy}|undefined;
 export function __resetDataPinForTests(){pinnedDataDir=undefined;}
+export function __setCodexAclContextForTests(context:CodexAclContext|undefined){codexAclContextForTests=context;}
 const windowsAclCheck = String.raw`
 $ErrorActionPreference = "Stop"
 $target = [Environment]::GetEnvironmentVariable("SOL_ADVISOR_ACL_PATH", "Process")
 $kind = [Environment]::GetEnvironmentVariable("SOL_ADVISOR_ACL_KIND", "Process")
+$policy = [Environment]::GetEnvironmentVariable("SOL_ADVISOR_ACL_POLICY", "Process")
+$referencePath = [Environment]::GetEnvironmentVariable("SOL_ADVISOR_ACL_REFERENCE", "Process")
 if ($kind -eq "directory") {
   $security = [IO.Directory]::GetAccessControl($target)
 } elseif ($kind -eq "file") {
@@ -40,6 +46,65 @@ if ($kind -eq "directory") {
 } else {
   throw "Unsupported ACL object kind"
 }
+$raw = [Security.AccessControl.RawSecurityDescriptor]::new($security.GetSecurityDescriptorBinaryForm(), 0)
+if ($null -eq $raw.DiscretionaryAcl) { Write-Output "unsafe-null-dacl"; exit 0 }
+$sidType = [Security.Principal.SecurityIdentifier]
+$accessSection = [Security.AccessControl.AccessControlSections]::Access
+
+if ($policy -eq "codex-root") {
+  $reference = [IO.Directory]::GetAccessControl($referencePath)
+  $referenceRaw = [Security.AccessControl.RawSecurityDescriptor]::new($reference.GetSecurityDescriptorBinaryForm(), 0)
+  if ($null -eq $referenceRaw.DiscretionaryAcl) { Write-Output "unsafe-reference-null-dacl"; exit 0 }
+  $owner = $security.GetOwner($sidType).Value
+  $referenceOwner = $reference.GetOwner($sidType).Value
+  if ($owner -ne $referenceOwner) { Write-Output "unsafe-reference-owner"; exit 0 }
+  if ($security.AreAccessRulesProtected -or $reference.AreAccessRulesProtected) { Write-Output "unsafe-protected-acl"; exit 0 }
+  if ($security.GetAccessRules($true, $false, $sidType).Count -ne 0 -or $reference.GetAccessRules($true, $false, $sidType).Count -ne 0) { Write-Output "unsafe-explicit-acl"; exit 0 }
+  if ($security.GetSecurityDescriptorSddlForm($accessSection) -ne $reference.GetSecurityDescriptorSddlForm($accessSection)) { Write-Output "unsafe-reference-acl"; exit 0 }
+  $broadPrincipals = @("S-1-1-0", "S-1-5-32-545", "S-1-5-11")
+  foreach ($entry in $security.GetAccessRules($true, $true, $sidType)) {
+    if ($entry.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and $broadPrincipals -contains $entry.IdentityReference.Value) { Write-Output "unsafe-access"; exit 0 }
+  }
+  Write-Output "private"
+  exit 0
+}
+
+if ($policy -eq "codex-child") {
+  $reference = [IO.Directory]::GetAccessControl($referencePath)
+  $referenceRaw = [Security.AccessControl.RawSecurityDescriptor]::new($reference.GetSecurityDescriptorBinaryForm(), 0)
+  if ($null -eq $referenceRaw.DiscretionaryAcl) { Write-Output "unsafe-reference-null-dacl"; exit 0 }
+  $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  $allowedOwners = @(
+    $reference.GetOwner($sidType).Value,
+    $currentUser,
+    "S-1-5-18",
+    "S-1-5-32-544"
+  )
+  $codexGroup = $null
+  try {
+    $codexGroup = [Security.Principal.NTAccount]::new(
+      [Environment]::MachineName,
+      "CodexSandboxUsers"
+    ).Translate($sidType)
+  } catch [Security.Principal.IdentityNotMappedException] {}
+  if ($null -ne $codexGroup) {
+    try {
+      foreach ($member in Get-LocalGroupMember -SID $codexGroup -ErrorAction Stop) {
+        $allowedOwners += $member.SID.Value
+      }
+    } catch {
+      Write-Output "unsafe-codex-group"
+      exit 0
+    }
+  }
+  $owner = $security.GetOwner($sidType).Value
+  if ($allowedOwners -notcontains $owner) { Write-Output "unsafe-child-owner"; exit 0 }
+  if ($security.AreAccessRulesProtected) { Write-Output "unsafe-protected-acl"; exit 0 }
+  if ($security.GetAccessRules($true, $false, $sidType).Count -ne 0) { Write-Output "unsafe-explicit-acl"; exit 0 }
+  Write-Output "private"
+  exit 0
+}
+
 $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $allowedOwners = @(
   $currentUser,
@@ -48,8 +113,6 @@ $allowedOwners = @(
 )
 $owner = $security.GetOwner([Security.Principal.SecurityIdentifier]).Value
 if ($allowedOwners -notcontains $owner) { Write-Output "unsafe-owner"; exit 0 }
-$raw = [Security.AccessControl.RawSecurityDescriptor]::new($security.GetSecurityDescriptorBinaryForm(), 0)
-if ($null -eq $raw.DiscretionaryAcl) { Write-Output "unsafe-null-dacl"; exit 0 }
 $allowed = @(
   $currentUser,
   "S-1-5-18",
@@ -79,6 +142,7 @@ foreach ($entry in $security.GetAccessRules($true, $true, [Security.Principal.Se
 Write-Output "private"
 `;
 type WindowsAclKind="directory"|"file";
+type WindowsAclPolicy="strict"|"codex-root"|"codex-child";
 function windowsPowerShellPath(){
   const roots=[process.env.SystemRoot,process.env.WINDIR,process.env.SystemDrive?join(process.env.SystemDrive,"Windows"):undefined,join(parse(process.execPath).root,"Windows"),join(parse(homedir()).root,"Windows")]
     .filter((root):root is string=>typeof root==="string"&&isAbsolute(root));
@@ -90,31 +154,83 @@ function windowsPowerShellPath(){
   }
   throw new Error("Windows PowerShell is unavailable");
 }
-function assertPrivateWindowsPath(path:string,label:string,kind:WindowsAclKind){
-  const cacheKey=`${kind}:${path}`;if(activeWindowsAclChecks?.has(cacheKey))return;
+function assertPrivateWindowsPath(path:string,label:string,kind:WindowsAclKind,policy:WindowsAclPolicy="strict",referencePath?:string){
+  const cacheKey=`${policy}:${kind}:${path}:${referencePath??""}`;if(activeWindowsAclChecks?.has(cacheKey))return;
   let result:string;
   try{
-    result=execFileSync(windowsPowerShellPath(),["-NoLogo","-NoProfile","-NonInteractive","-Command",windowsAclCheck],{encoding:"utf8",env:{...process.env,SOL_ADVISOR_ACL_PATH:path,SOL_ADVISOR_ACL_KIND:kind},timeout:30000,windowsHide:true}).trim();
+    result=execFileSync(windowsPowerShellPath(),["-NoLogo","-NoProfile","-NonInteractive","-Command",windowsAclCheck],{encoding:"utf8",env:{...process.env,SOL_ADVISOR_ACL_PATH:path,SOL_ADVISOR_ACL_KIND:kind,SOL_ADVISOR_ACL_POLICY:policy,...(referencePath?{SOL_ADVISOR_ACL_REFERENCE:referencePath}:{})},timeout:30000,windowsHide:true}).trim();
   }catch(error){
     const code=error&&typeof error==="object"&&"code" in error&&typeof error.code==="string"?error.code:"unknown";
     throw new Error(`${label} ACL could not be verified (${code})`);
   }
   if(result!=="private"){
-    const reason=result==="unsafe-owner"?"owner is outside the approved Windows principals":result==="unsafe-null-dacl"?"null DACL grants unrestricted access":result==="unsafe-codex-access"?"CodexSandboxUsers allow ACE exceeds read/execute":result==="unsafe-access"?"ACL contains an unapproved allow ACE":"Windows ACL verification returned an unexpected result";
+    const reasons:Record<string,string>={
+      "unsafe-owner":"owner is outside the approved Windows principals",
+      "unsafe-null-dacl":"null DACL grants unrestricted access",
+      "unsafe-reference-null-dacl":"trusted Codex plugin ACL has a null DACL",
+      "unsafe-reference-owner":"owner does not match the trusted Codex plugin owner",
+      "unsafe-reference-acl":"ACL does not match the trusted Codex plugin ACL",
+      "unsafe-protected-acl":"ACL inheritance is disabled",
+      "unsafe-explicit-acl":"explicit ACL entries are present",
+      "unsafe-codex-group":"CodexSandboxUsers membership could not be verified",
+      "unsafe-child-owner":"child owner is outside the trusted Codex principals",
+      "unsafe-codex-access":"CodexSandboxUsers allow ACE exceeds read/execute",
+      "unsafe-access":"ACL contains an unapproved allow ACE"
+    };
+    const reason=reasons[result]??"Windows ACL verification returned an unexpected result";
     throw new Error(`${label} must be private (${reason})`);
   }
   activeWindowsAclChecks?.add(cacheKey);
+}
+function findCodexPluginsRoot(){
+  if(codexAclContextForTests)return resolve(codexAclContextForTests.pluginsRoot);
+  let cursor=pluginRoot;
+  while(true){
+    if(basename(cursor).toLowerCase()==="plugins"){
+      const cacheRoot=join(cursor,"cache"),rel=relative(cacheRoot,pluginRoot);
+      if(rel&&!isAbsolute(rel)&&rel!==".."&&!rel.startsWith(`..${sep}`))return cursor;
+    }
+    const parent=dirname(cursor);if(parent===cursor)return undefined;cursor=parent;
+  }
+}
+function codexManagedAclContext(path:string){
+  const pluginsRoot=findCodexPluginsRoot();if(!pluginsRoot)return undefined;
+  const managedRoot=join(pluginsRoot,"data","agent-plugins"),rel=relative(managedRoot,path);
+  if(isAbsolute(rel)||rel===".."||rel.startsWith(`..${sep}`)||rel.includes(sep)||!/^[a-f0-9]{64}$/i.test(rel))return undefined;
+  const referenceRoot=resolve(codexAclContextForTests?.referenceRoot??pluginRoot);
+  if(!existsSync(referenceRoot)||!lstatSync(referenceRoot).isDirectory()||lstatSync(referenceRoot).isSymbolicLink())throw new Error("trusted Codex plugin root must be a real directory");
+  return {pluginsRoot,referenceRoot:realpathSync(referenceRoot)};
+}
+function assertPrivateDataRoot(path:string,label:string):WindowsDataPolicy{
+  if(platform()!=="win32"){
+    if((statSync(path).mode&0o077)!==0)throw new Error(`${label} must be private (no group/world permission bits)`);
+    return "strict";
+  }
+  const context=codexManagedAclContext(path);
+  if(context){assertPrivateWindowsPath(path,label,"directory","codex-root",context.referenceRoot);return "codex-managed";}
+  assertPrivateWindowsPath(path,label,"directory");
+  return "strict";
+}
+function assertPinnedDescendant(path:string,label:string){
+  const root=pinnedDataDir?.real;if(!root)throw new Error(`${label} cannot be checked before PLUGIN_DATA is pinned`);
+  const rel=relative(root,resolve(path));if(!rel||isAbsolute(rel)||rel===".."||rel.startsWith(`..${sep}`))throw new Error(`${label} escapes the pinned data root`);
 }
 function assertPrivateDirectory(path:string,label:string){
   if(platform()!=="win32"){
     if((statSync(path).mode&0o077)!==0)throw new Error(`${label} must be private (no group/world permission bits)`);
     return;
   }
+  if(pinnedDataDir?.windowsPolicy==="codex-managed"){
+    assertPinnedDescendant(path,label);assertPrivateWindowsPath(path,label,"directory","codex-child",pinnedDataDir.real);return;
+  }
   assertPrivateWindowsPath(path,label,"directory");
 }
 function assertPrivateFile(path:string,label:string){
   if(platform()!=="win32")return;
   const info=lstatSync(path);if(info.isSymbolicLink()||!info.isFile())throw new Error(`${label} must be a regular non-symlink file`);
+  if(pinnedDataDir?.windowsPolicy==="codex-managed"){
+    assertPinnedDescendant(path,label);assertPrivateWindowsPath(path,label,"file","codex-child",pinnedDataDir.real);return;
+  }
   assertPrivateWindowsPath(path,label,"file");
 }
 function dataDir(): string {
@@ -124,10 +240,9 @@ function dataDir(): string {
   if(forbidden.has(lexical)) throw new Error("PLUGIN_DATA cannot be filesystem root, home, or plugin root");
   let cursor=filesystemRoot;for(const part of relative(filesystemRoot,lexical).split(sep).filter(Boolean)){cursor=join(cursor,part);if(existsSync(cursor)&&lstatSync(cursor).isSymbolicLink())throw new Error(`PLUGIN_DATA has symlink ancestor: ${cursor}`);}
   if (!existsSync(lexical) || !lstatSync(lexical).isDirectory() || lstatSync(lexical).isSymbolicLink()) throw new Error("PLUGIN_DATA must be an existing non-symlink directory");
-  const actual=realpathSync(lexical), st=statSync(actual), pinned=pinnedDataDir;
-  assertPrivateDirectory(actual,"PLUGIN_DATA");
-  if(pinned&&(pinned.lexical!==lexical||pinned.real!==actual||pinned.dev!==st.dev||pinned.ino!==st.ino))throw new Error("PLUGIN_DATA identity changed during this server process");
-  if(!pinned)pinnedDataDir={lexical,real:actual,dev:st.dev,ino:st.ino}; return actual;
+  const actual=realpathSync(lexical), st=statSync(actual), pinned=pinnedDataDir,windowsPolicy=assertPrivateDataRoot(actual,"PLUGIN_DATA");
+  if(pinned&&(pinned.lexical!==lexical||pinned.real!==actual||pinned.dev!==st.dev||pinned.ino!==st.ino||pinned.windowsPolicy!==windowsPolicy))throw new Error("PLUGIN_DATA identity changed during this server process");
+  if(!pinned)pinnedDataDir={lexical,real:actual,dev:st.dev,ino:st.ino,windowsPolicy}; return actual;
 }
 function configPath() { return join(dataDir(), "config.json"); }
 function manifestPath() { return join(dataDir(), "managed-files.json"); }

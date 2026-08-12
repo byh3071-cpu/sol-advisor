@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync, existsSync, realpathSync, chmodSync, statSync, renameSync, readdirSync } from "node:fs";
 import { dirname, join, parse } from "node:path";
 import { homedir, tmpdir } from "node:os";
-import { __resetDataPinForTests, __setManifestWriteFaultForTests, callTool, handle, renderAdapter } from "./server";
+import { __resetDataPinForTests, __setCodexAclContextForTests, __setManifestWriteFaultForTests, callTool, handle, renderAdapter } from "./server";
 
 if(process.platform==="win32")setDefaultTimeout(30_000);
 let root="", data="", workspace="";
@@ -26,8 +26,8 @@ function makePrivate(path:string){
 function makeNullDacl(path:string){
  execFileSync(windowsPowerShell,["-NoLogo","-NoProfile","-NonInteractive","-Command",'$security=[IO.Directory]::GetAccessControl($env:SOL_ADVISOR_ACL_PATH);$security.SetSecurityDescriptorSddlForm("D:NO_ACCESS_CONTROL",[Security.AccessControl.AccessControlSections]::Access);[IO.Directory]::SetAccessControl($env:SOL_ADVISOR_ACL_PATH,$security)'],{env:{...process.env,SOL_ADVISOR_ACL_PATH:path}});
 }
-beforeEach(()=>{__resetDataPinForTests();root=realpathSync(mkdtempSync(join(tmpdir(),"sol-advisor-test-")));data=join(root,"data");workspace=join(root,"work");mkdirSync(data);makePrivate(data);mkdirSync(workspace);process.env.PLUGIN_DATA=data;});
-afterEach(()=>{__setManifestWriteFaultForTests(undefined);__resetDataPinForTests();delete process.env.PLUGIN_DATA;rmSync(root,{recursive:true,force:true});});
+beforeEach(()=>{__setCodexAclContextForTests(undefined);__resetDataPinForTests();root=realpathSync(mkdtempSync(join(tmpdir(),"sol-advisor-test-")));data=join(root,"data");workspace=join(root,"work");mkdirSync(data);makePrivate(data);mkdirSync(workspace);process.env.PLUGIN_DATA=data;});
+afterEach(()=>{__setManifestWriteFaultForTests(undefined);__setCodexAclContextForTests(undefined);__resetDataPinForTests();delete process.env.PLUGIN_DATA;rmSync(root,{recursive:true,force:true});});
 
 describe("MCP protocol",()=>{
  test("initialize ping and tools",async()=>{
@@ -115,6 +115,28 @@ describe("PLUGIN_DATA boundary",()=>{
    __setManifestWriteFaultForTests(undefined);makePrivate(data);
    if(created)execFileSync(windowsPowerShell,["-NoLogo","-NoProfile","-NonInteractive","-Command","Remove-LocalGroup -Name $env:SOL_ADVISOR_TEST_GROUP"],{env:{...process.env,SOL_ADVISOR_TEST_GROUP:codexSandboxGroup}});
   }
+ },90_000);
+ test("accepts an untampered Codex-managed inherited ACL and rejects explicit grants",async()=>{
+  if(process.platform!=="win32")return;
+  const codexSid=windowsLocalGroupSid(codexSandboxGroup);if(!codexSid)return;
+  const pluginsRoot=join(root,"codex-plugins"),referenceRoot=join(pluginsRoot,"cache","sol-advisor","sol-advisor","0.5.0"),managedRoot=join(pluginsRoot,"data","agent-plugins"),managedData=join(managedRoot,"a".repeat(64));
+  mkdirSync(pluginsRoot);
+  const currentSid=execFileSync(windowsPowerShell,["-NoLogo","-NoProfile","-NonInteractive","-Command","[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"],{encoding:"utf8"}).trim();
+  execFileSync(icacls,[pluginsRoot,"/inheritance:r","/grant:r",`*${currentSid}:(OI)(CI)F`,`*S-1-5-18:(OI)(CI)F`,`*S-1-5-32-544:(OI)(CI)F`,`*${codexSid}:(OI)(CI)M`]);
+  mkdirSync(referenceRoot,{recursive:true});mkdirSync(managedData,{recursive:true});
+  __setCodexAclContextForTests({pluginsRoot,referenceRoot});data=managedData;process.env.PLUGIN_DATA=data;__resetDataPinForTests();
+  expect((await callTool("get_setup_status") as any).status).toBe("missing");
+  __setCodexAclContextForTests({pluginsRoot,referenceRoot:realpathSync(join(windowsRoot,"System32"))});__resetDataPinForTests();
+  await expect(callTool("get_setup_status")).rejects.toThrow("trusted Codex plugin owner");
+  __setCodexAclContextForTests({pluginsRoot,referenceRoot});__resetDataPinForTests();
+  execFileSync(icacls,[pluginsRoot,"/grant","*S-1-1-0:(OI)(CI)R"]);__resetDataPinForTests();
+  await expect(callTool("get_setup_status")).rejects.toThrow("unapproved allow ACE");
+  execFileSync(icacls,[pluginsRoot,"/remove:g","*S-1-1-0"]);__resetDataPinForTests();
+  await callTool("save_preferences",base());expect((await callTool("get_setup_status") as any).status).toBe("ready");
+  const config=join(data,"config.json");execFileSync(icacls,[config,"/grant",`${windowsUsersSid}:R`]);__resetDataPinForTests();
+  const unsafeChild:any=await callTool("get_setup_status");expect(unsafeChild.status).toBe("corrupt");expect(unsafeChild.detail).toContain("explicit ACL");
+  execFileSync(icacls,[data,"/grant",`${windowsUsersSid}:(OI)(CI)R`]);__resetDataPinForTests();
+  await expect(callTool("get_setup_status")).rejects.toThrow("explicit ACL");
  },90_000);
 });
 
