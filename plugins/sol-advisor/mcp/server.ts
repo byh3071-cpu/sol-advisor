@@ -1,6 +1,5 @@
 #!/usr/bin/env bun
 import { createHash, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { constants as fsConstants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, copyFileSync, chmodSync, linkSync, statSync, openSync, fsyncSync, closeSync, readdirSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
@@ -158,7 +157,12 @@ function assertPrivateWindowsPath(path:string,label:string,kind:WindowsAclKind,p
   const cacheKey=`${policy}:${kind}:${path}:${referencePath??""}`;if(activeWindowsAclChecks?.has(cacheKey))return;
   let result:string;
   try{
-    result=execFileSync(windowsPowerShellPath(),["-NoLogo","-NoProfile","-NonInteractive","-Command",windowsAclCheck],{encoding:"utf8",env:{...process.env,SOL_ADVISOR_ACL_PATH:path,SOL_ADVISOR_ACL_KIND:kind,SOL_ADVISOR_ACL_POLICY:policy,...(referencePath?{SOL_ADVISOR_ACL_REFERENCE:referencePath}:{})},timeout:30000,windowsHide:true}).trim();
+    const completed=Bun.spawnSync([windowsPowerShellPath(),"-NoLogo","-NoProfile","-NonInteractive","-Command",windowsAclCheck],{stdout:"pipe",stderr:"pipe",env:{...process.env,SOL_ADVISOR_ACL_PATH:path,SOL_ADVISOR_ACL_KIND:kind,SOL_ADVISOR_ACL_POLICY:policy,...(referencePath?{SOL_ADVISOR_ACL_REFERENCE:referencePath}:{})},timeout:30000,windowsHide:true});
+    if(!completed.success){
+      const code=completed.exitedDueToTimeout?"ETIMEDOUT":completed.signalCode??`exit-${completed.exitCode}`;
+      throw Object.assign(new Error("Windows ACL helper failed"),{code});
+    }
+    result=new TextDecoder().decode(completed.stdout).trim();
   }catch(error){
     const code=error&&typeof error==="object"&&"code" in error&&typeof error.code==="string"?error.code:"unknown";
     throw new Error(`${label} ACL could not be verified (${code})`);
